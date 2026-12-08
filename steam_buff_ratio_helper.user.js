@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 挂刀比例助手（BUFF CSV）
 // @namespace    https://chatgpt.com/
-// @version      0.1.5
+// @version      0.1.6
 // @description  导入 BUFF 购买记录，在 Steam 出售框实时显示实际挂刀比例，并按卖盘深度与近期成交给出快速/均衡/耐心挂价建议。
 // @author       OpenAI
 // @match        https://steamcommunity.com/id/*/inventory*
@@ -87,6 +87,7 @@
         }
       }
 
+      if (inQuotes) throw new Error('CSV 引号未闭合，请重新导出原文件');
       row.push(field);
       if (row.some((value) => value !== '')) rows.push(row);
       return rows;
@@ -100,8 +101,9 @@
     }
 
     function parsePriceCny(value) {
-      const cleaned = String(value ?? '').replace(/,/g, '').replace(/[^0-9.+-]/g, '');
-      const number = Number.parseFloat(cleaned);
+      const raw = String(value ?? '').trim().replace(/^(?:CNY|RMB|[¥￥])\s*/i, '').replace(/\s*元$/, '');
+      if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,4})?$/.test(raw)) return NaN;
+      const number = Number(raw.replace(/,/g, ''));
       return Number.isFinite(number) && number >= 0 ? number : NaN;
     }
 
@@ -178,24 +180,28 @@
       const index = Object.fromEntries(headers.map((header, i) => [header, i]));
       const records = [];
       const warnings = [];
+      const occurrences = new Map();
 
       for (let rowIndex = 1; rowIndex < rows.length; rowIndex += 1) {
         const row = rows[rowIndex];
         const status = String(row[index['交易状态']] ?? '').trim();
-        if (status && status !== '交易成功') continue;
+        if (status !== '交易成功') continue;
 
         const { url, name } = parseHyperlinkCell(row[index['饰品']]);
         const priceCny = parsePriceCny(row[index['价格']]);
         const purchasedAt = String(row[index['时间']] ?? '').trim();
-        if (!name || !Number.isFinite(priceCny) || !purchasedAt) {
+        if (!name || !Number.isFinite(priceCny) || priceCny <= 0 || !purchasedAt) {
           warnings.push(`第 ${rowIndex + 1} 行无法解析，已跳过`);
           continue;
         }
 
         const meta = parseUrlMeta(url);
-        const idSource = [name, purchasedAt, priceCny.toFixed(4), meta.assetid, meta.goodsId].join('|');
+        const steamId = String(row[index['己方Steam']] ?? '').replace(/^'/, '').trim();
+        const key = JSON.stringify([steamId, name, purchasedAt, priceCny, meta.assetid, meta.goodsId]);
+        const occurrence = (occurrences.get(key) ?? 0) + 1;
+        occurrences.set(key, occurrence);
         records.push({
-          id: `buff_${stableHash(idSource)}`,
+          id: 'buff2:' + key + ':' + occurrence,
           name: name.trim(),
           normalizedName: normalizeItemName(name),
           purchasedAt,
@@ -206,7 +212,7 @@
           status: status || '交易成功',
           url,
           game: String(row[index['游戏']] ?? 'csgo').trim(),
-          steamId: String(row[index['己方Steam']] ?? '').replace(/^'/, '').trim(),
+          steamId,
           ...meta,
           used: false,
         });
@@ -246,8 +252,11 @@
       return maxLength ? 1 - levenshtein(x, y) / maxLength : 1;
     }
 
-    function findRecordMatches(itemNames, records) {
-      const candidates = [...new Set((itemNames ?? []).filter(Boolean).map(normalizeItemName))];
+    function findRecordMatches(itemNames, records, marketHashName = '') {
+      const canonical = normalizeItemName(marketHashName);
+      const traits = [...new Set(['stattrak', 'souvenir', ...WEAR_MAP.values()])].filter(trait => canonical.includes(trait));
+      const candidates = [...new Set((itemNames ?? []).filter(Boolean).map(normalizeItemName))]
+        .filter(name => traits.every(trait => name.includes(trait)));
       const exact = records.filter((record) => candidates.includes(record.normalizedName));
       if (exact.length) {
         return exact
@@ -273,8 +282,15 @@
       const oldById = new Map((existing ?? []).map((record) => [record.id, record]));
       const merged = new Map(oldById);
       for (const record of incoming ?? []) {
-        const old = oldById.get(record.id);
-        merged.set(record.id, { ...record, used: old?.used ?? false });
+        // Retain the ID of a pre-0.1.6 record, including existing manual assignments.
+        const legacyId = 'buff_' + stableHash([record.name, record.purchasedAt, record.priceCny.toFixed(4),
+          record.assetid || '', record.goodsId || ''].join('|'));
+        const legacy = oldById.get(legacyId);
+        const samePurchase = legacy && legacy.name === record.name && legacy.purchasedAt === record.purchasedAt
+          && legacy.priceCny === record.priceCny && (legacy.steamId || '') === record.steamId
+          && (legacy.assetid || '') === record.assetid && (legacy.goodsId || '') === record.goodsId;
+        const id = samePurchase && record.id.endsWith(':1') ? legacyId : record.id;
+        merged.set(id, { ...record, id, used: oldById.get(id)?.used ?? false });
       }
       return [...merged.values()].sort((a, b) => a.purchasedAtMs - b.purchasedAtMs || a.id.localeCompare(b.id));
     }
@@ -387,7 +403,7 @@
       if (Number.isFinite(historyMedianMinor) && historyMedianMinor > 0) {
         const cap = Math.round(historyMedianMinor * 1.03);
         if (balanced > cap) {
-          balanced = Math.max(floor, cap);
+          balanced = Math.max(lowest, floor, cap);
           balancedReason += '；受近期成交中位价限制';
         }
       }
@@ -421,6 +437,43 @@
           patient: `允许约 ${patientQueueBudget} 件排队，换取更低比例`,
         },
       };
+    }
+
+    function feeQuote(wallet, data) {
+      const minimum = Number(wallet?.wallet_market_minimum);
+      const step = Number(wallet?.wallet_currency_increment);
+      if (!Number.isSafeInteger(minimum) || minimum <= 0 || !Number.isSafeInteger(step) || step <= 0) return null;
+      const rules = [data?.steam_fee, data?.publisher_fee];
+      for (const rule of rules) {
+        if (rule?.fee_rate == null || String(rule.fee_rate).trim() === '') return null;
+        const rate = Number(rule.fee_rate);
+        const cap = Number(rule.fee_cap ?? 0);
+        if (!Number.isFinite(rate) || rate < 0 || !Number.isSafeInteger(cap) || cap < 0
+          || (cap && Number(rule.ecurrency) !== Number(wallet.wallet_currency))) return null;
+      }
+      function buyerFor(net) {
+        const base = net <= minimum ? minimum : Math.ceil(net / step) * step;
+        let total = base;
+        for (const rule of rules) {
+          if (Number(rule.fee_rate) <= 0.00001) continue;
+          const raw = Math.trunc(base * Number(rule.fee_rate));
+          const fee = raw <= minimum ? minimum : Math.max(step, Math.round(raw / step) * step);
+          total += Math.min(fee, Number(rule.fee_cap) || Infinity);
+        }
+        return total;
+      }
+      function netFor(total) {
+        if (!Number.isSafeInteger(total) || total < buyerFor(minimum)) return null;
+        let low = 0;
+        let high = Math.floor(total / step);
+        while (low < high) {
+          const mid = low + Math.ceil((high - low) / 2);
+          if (buyerFor(mid * step) <= total) low = mid;
+          else high = mid - 1;
+        }
+        return Math.max(minimum, low * step);
+      }
+      return { buyerFor, netFor };
     }
 
     function calculateRatio(costCny, uahPerCny, receiveMinor, divisor = 100) {
@@ -505,6 +558,7 @@
       weightedMedian,
       inferTickMinor,
       recommendPrices,
+      feeQuote,
       calculateRatio,
       parseHistory,
       readMarketPage,
@@ -518,7 +572,7 @@
 
   const uw = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const APP = Object.freeze({
-    version: '0.1.5',
+    version: '0.1.6',
     recordsKey: 'sbrh.buffRecords.v1',
     settingsKey: 'sbrh.settings.v1',
     assignmentsKey: 'sbrh.assignments.v1',
@@ -540,6 +594,7 @@
     settings: { ...DEFAULT_SETTINGS, ...loadJson(APP.settingsKey, {}) },
     assignments: loadJson(APP.assignmentsKey, {}),
     currentRate: null,
+    fees: null,
     sale: null,
     panel: null,
     settingsModal: null,
@@ -565,6 +620,10 @@
 
   function saveJson(key, value) {
     localStorage.setItem(key, JSON.stringify(value));
+  }
+
+  function ledgerWrite(operation) {
+    return navigator.locks ? navigator.locks.request('sbrh.ledger.v1', operation) : Promise.resolve().then(operation);
   }
 
   function escapeHtml(value) {
@@ -613,7 +672,9 @@
     });
   }
 
+  let rateRequest = 0;
   async function getExchangeRate(force = false) {
+    const generation = ++rateRequest;
     if (state.settings.rateMode === 'manual') {
       const manual = Number(state.settings.manualUahPerCny);
       if (Number.isFinite(manual) && manual > 0) {
@@ -640,20 +701,18 @@
         date: String(item?.exchangedate ?? ''),
         fetchedAt: Date.now(),
       };
+      if (generation !== rateRequest) return state.currentRate;
       saveJson(APP.rateKey, result);
       state.currentRate = result;
       return result;
     } catch (error) {
+      if (generation !== rateRequest) return state.currentRate;
       console.warn('[挂刀助手] NBU 汇率获取失败', error);
       if (cached?.rate) {
         state.currentRate = { ...cached, source: `${cached.source || '缓存'}（缓存）` };
         return state.currentRate;
       }
-      const manual = Number(state.settings.manualUahPerCny);
-      if (Number.isFinite(manual) && manual > 0) {
-        state.currentRate = { rate: manual, source: '手动备用', date: '' };
-        return state.currentRate;
-      }
+      state.currentRate = null;
       throw error;
     }
   }
@@ -788,65 +847,34 @@
     return Number.isFinite(major) ? Math.round(major * 100) : null;
   }
 
-  function sellerReceiveForBuyerMinor(buyerMinor, item = state.currentItem) {
-    const total = Math.round(Number(buyerMinor));
-    if (!Number.isFinite(total) || total <= 0) return null;
-    try {
-      const publisherFee = Number.isFinite(item?.marketFee)
-        ? item.marketFee
-        : Number(uw.g_rgWalletInfo?.wallet_publisher_fee_percent_default ?? 0.10);
-      if (typeof uw.CalculateFeeAmount === 'function') {
-        const info = uw.CalculateFeeAmount(total, publisherFee);
-        const fees = Number(info?.fees);
-        if (Number.isFinite(fees)) return total - fees;
-      }
-    } catch (error) {
-      console.debug('[挂刀助手] Steam 手续费函数调用失败', error);
+  const feeCache = new Map();
+  async function loadFees(item, force = false) {
+    const wallet = uw.g_rgWalletInfo;
+    if (Number(wallet?.wallet_currency) !== 18 || !(Number(wallet.wallet_market_minimum) > 0)
+      || !(Number(wallet.wallet_currency_increment) > 0)) return null;
+    const key = item.appid + ':' + wallet.wallet_currency;
+    let entry = feeCache.get(key);
+    if (force || !entry || Date.now() >= entry.expires) {
+      const request = fetch('/market/ajaxfeestructure/?appid=' + item.appid, {
+        credentials: 'same-origin', signal: AbortSignal.timeout(7000),
+      }).then(async response => {
+        if (!response.ok) return null;
+        const data = await response.json();
+        return Number(data.success) === 1 ? Core.feeQuote(wallet, data) : null;
+      }).catch(() => null);
+      entry = { request, expires: Date.now() + 30000 };
+      feeCache.set(key, entry);
     }
-    return Math.max(1, Math.floor(total / 1.15));
-  }
-
-  function buyerMinorForDesiredReceive(receiveMinor, item = state.currentItem) {
-    const desired = Math.max(1, Math.ceil(Number(receiveMinor)));
-    try {
-      const publisherFee = Number.isFinite(item?.marketFee)
-        ? item.marketFee
-        : Number(uw.g_rgWalletInfo?.wallet_publisher_fee_percent_default ?? 0.10);
-      if (typeof uw.CalculateAmountToSendForDesiredReceivedAmount === 'function') {
-        const info = uw.CalculateAmountToSendForDesiredReceivedAmount(desired, publisherFee);
-        const amount = Number(info?.amount);
-        if (Number.isFinite(amount) && amount > 0) return amount;
-      }
-    } catch (error) {
-      console.debug('[挂刀助手] Steam 反推手续费函数调用失败', error);
-    }
-
-    let total = Math.max(desired, Math.ceil(desired * 1.15));
-    for (let i = 0; i < 1000; i += 1) {
-      const receive = sellerReceiveForBuyerMinor(total, item);
-      if (receive >= desired) return total;
-      total += 1;
-    }
-    return total;
+    return entry.request;
   }
 
   function ratioFloorForRecord(record) {
     const rate = Number(state.currentRate?.rate);
     const limit = Number(state.settings.ratioLimit);
-    if (!record || !Number.isFinite(rate) || rate <= 0 || !Number.isFinite(limit) || limit <= 0) return null;
+    if (!record || !(rate > 0 && limit > 0)) return null;
     const desiredReceiveMinor = Math.ceil((record.priceCny * rate / limit) * 100);
-    let buyerMinor = buyerMinorForDesiredReceive(desiredReceiveMinor);
-    for (let i = 0; i < 20; i += 1) {
-      const actualReceive = sellerReceiveForBuyerMinor(buyerMinor);
-      const ratio = Core.calculateRatio(record.priceCny, rate, actualReceive);
-      if (ratio !== null && ratio <= limit) break;
-      buyerMinor += 1;
-    }
-    return {
-      buyerMinor,
-      receiveMinor: sellerReceiveForBuyerMinor(buyerMinor),
-      desiredReceiveMinor,
-    };
+    const buyerMinor = state.fees ? Math.ceil(state.fees.buyerFor(desiredReceiveMinor) / 100) * 100 : null;
+    return { desiredReceiveMinor, buyerMinor, receiveMinor: buyerMinor && state.fees.netFor(buyerMinor) };
   }
 
   function currentRecord() {
@@ -854,20 +882,29 @@
   }
 
   function updateMatches(item) {
-    state.currentMatches = Core.findRecordMatches(item.names, state.records);
-    const assigned = item.assetId ? state.assignments[item.assetId] : null;
-    const assignedExists = state.currentMatches.some((entry) => entry.record.id === assigned);
-    if (assignedExists) state.selectedRecordId = assigned;
-    else {
-      const preferred = state.currentMatches.find((entry) => !entry.record.used) ?? state.currentMatches[0];
-      state.selectedRecordId = preferred?.record.id ?? null;
-    }
+    const owner = String(uw.g_steamID || '');
+    const eligible = state.records.filter(r => (!r.appid || Number(r.appid) === item.appid)
+      && (!owner || !r.steamId || owner === r.steamId));
+    state.currentMatches = Core.findRecordMatches(item.names, eligible, item.marketHashName);
+    const scopedKey = owner + ':' + item.appid + ':' + item.assetId;
+    const prior = owner && item.assetId && state.assignments[scopedKey];
+    const legacy = item.assetId && state.assignments[item.assetId];
+    const choice = state.currentMatches.find(({ record }) => !record.used && (record.id === prior ||
+      (record.id === legacy && owner && record.steamId === owner)));
+    const exact = state.currentMatches.find(({ record, exact }) => exact && !record.used && owner && record.steamId === owner);
+    state.selectedRecordId = (choice || exact)?.record.id ?? null;
   }
 
   function saveAssignment() {
-    if (!state.currentItem?.assetId || !state.selectedRecordId) return;
-    state.assignments[state.currentItem.assetId] = state.selectedRecordId;
-    saveJson(APP.assignmentsKey, state.assignments);
+    const item = state.currentItem;
+    if (!item?.assetId || !state.selectedRecordId || !uw.g_steamID) return;
+    const key = String(uw.g_steamID || '') + ':' + item.appid + ':' + item.assetId;
+    const selected = state.selectedRecordId;
+    return ledgerWrite(() => {
+      const assignments = { ...loadJson(APP.assignmentsKey, {}), [key]: selected };
+      saveJson(APP.assignmentsKey, assignments);
+      state.assignments = assignments;
+    });
   }
 
   function injectStyles() {
@@ -979,8 +1016,11 @@
       try {
         const text = await file.text();
         const { records, warnings } = Core.parseBuffCsv(text);
-        state.records = Core.mergeRecords(state.records, records);
-        saveJson(APP.recordsKey, state.records);
+        await ledgerWrite(() => {
+          const merged = Core.mergeRecords(loadJson(APP.recordsKey, state.records), records);
+          saveJson(APP.recordsKey, merged);
+          state.records = merged;
+        });
         renderSettingsStatus();
         toast(`已导入 ${records.length} 条记录${warnings.length ? `，${warnings.length} 条警告` : ''}`, 'success');
         refreshCurrentItem(true);
@@ -991,12 +1031,14 @@
       }
     });
 
-    backdrop.querySelector('#sbrh-clear').addEventListener('click', () => {
+    backdrop.querySelector('#sbrh-clear').addEventListener('click', async () => {
       if (!confirm('确定清空本地 BUFF 购买记录和匹配状态吗？')) return;
-      state.records = [];
-      state.assignments = {};
-      saveJson(APP.recordsKey, []);
-      saveJson(APP.assignmentsKey, {});
+      await ledgerWrite(() => {
+        saveJson(APP.assignmentsKey, {});
+        saveJson(APP.recordsKey, []);
+        state.records = [];
+        state.assignments = {};
+      });
       renderSettingsStatus();
       refreshCurrentItem(true);
       toast('已清空本地记录');
@@ -1076,7 +1118,14 @@
     state.panel = panel;
 
     panel.querySelector('#sbrh-panel-settings').addEventListener('click', openSettings);
-    panel.querySelector('#sbrh-panel-refresh').addEventListener('click', () => fetchAndRenderMarket(true));
+    panel.querySelector('#sbrh-panel-refresh').addEventListener('click', () => {
+      const item = state.currentItem;
+      if (!item) return;
+      loadFees(item, true).then(fees => {
+        if (state.currentItem === item) { state.fees = fees; renderSellPanel(); }
+      });
+      fetchAndRenderMarket(true);
+    });
 
     return panel;
   }
@@ -1096,13 +1145,17 @@
 
     ++state.marketRequestToken;
     state.currentItem = item;
+    state.fees = null;
+    loadFees(item).then(fees => {
+      if (state.currentItem === item) { state.fees = fees; renderSellPanel(); }
+    });
     state.lastAssetId = item.assetId;
     state.marketData = null;
     updateMatches(item);
     await getExchangeRate(false).catch((error) => console.warn(error));
     if (state.currentItem !== item) return;
     renderSellPanel();
-    if (state.settings.autoRefreshMarket && Number(uw.g_rgWalletInfo?.wallet_currency ?? 18) === 18) fetchAndRenderMarket(false);
+    if (state.settings.autoRefreshMarket && Number(uw.g_rgWalletInfo?.wallet_currency) === 18) fetchAndRenderMarket(false);
   }
 
   function renderSellPanel() {
@@ -1115,9 +1168,10 @@
       updateMatches(item);
     }
 
-    const record = currentRecord();
-    if (Number(uw.g_rgWalletInfo?.wallet_currency ?? 18) !== 18) {
-      body.textContent = '当前汇率设置用于乌克兰格里夫纳（UAH）钱包。此钱包无法按 CNY→UAH 计算比例。';
+    const selectedCost = currentRecord();
+    const record = selectedCost?.used ? null : selectedCost;
+    if (Number(uw.g_rgWalletInfo?.wallet_currency) !== 18) {
+      body.textContent = '需要确认当前钱包为乌克兰格里夫纳（UAH）才能计算比例。';
       return;
     }
     const { buyerMinor, receiveMinor } = getPriceMinorExact();
@@ -1128,6 +1182,9 @@
     const limit = Number(state.settings.ratioLimit);
     const ratioClass = ratio === null ? '' : ratio <= limit ? 'good' : ratio <= limit + 0.03 ? 'warn' : 'bad';
     const floor = record ? ratioFloorForRecord(record) : null;
+    const feeMismatch = state.fees && buyerMinor > 0 && receiveMinor > 0
+      && state.fees.netFor(buyerMinor) !== receiveMinor;
+    if (floor && feeMismatch) floor.buyerMinor = null;
 
     const options = state.currentMatches.map(({ record: match, score, exact }) => {
       const selected = match.id === state.selectedRecordId ? 'selected' : '';
@@ -1142,7 +1199,7 @@
     } else if (!state.currentMatches.length) {
       matchHtml = `<span class="error">未找到“${escapeHtml(item.localizedName)}”的购买记录</span>`;
     } else {
-      matchHtml = `<select id="sbrh-record-select">${options}</select> <button type="button" id="sbrh-toggle-used" class="secondary">${record?.used ? '恢复未售' : '标记已售'}</button>`;
+      matchHtml = `<select id="sbrh-record-select"><option value="" disabled ${selectedCost ? '' : 'selected'}>请选择对应的成本记录</option>${options}</select> <button type="button" id="sbrh-toggle-used" class="secondary" ${selectedCost ? '' : 'disabled'}>${selectedCost?.used ? '恢复未售' : '标记已售'}</button>`;
     }
 
     const currentPriceHtml = ratio === null
@@ -1150,9 +1207,9 @@
       : `<span class="ratio ${ratioClass}">${ratio.toFixed(3)} ${ratio <= limit ? '✓' : '✕'}</span>
          <div class="muted">成本约 ₴${number(record.priceCny * rate, 2)}；Steam 到账约 ¥${number((receiveMinor / 100) / rate, 2)}</div>`;
 
-    const floorHtml = floor
+    const floorHtml = floor?.buyerMinor
       ? `${formatMinor(floor.buyerMinor)}（到账 ${formatMinor(floor.receiveMinor)}）`
-      : '—';
+      : floor ? '所需到账 ' + formatMinor(floor.desiredReceiveMinor) + (feeMismatch ? '（费率与出售框不一致）' : '（费率待确认）') : '—';
 
     const marketHtml = renderMarketSection(record, floor);
     body.innerHTML = `
@@ -1161,8 +1218,8 @@
         <div class="label">BUFF 成本</div><div class="value">${matchHtml}</div>
         <div class="label">实时金额</div><div class="value">买家支付 <b>${formatMinor(buyerMinor)}</b> → 您收款 <b>${formatMinor(receiveMinor)}</b></div>
         <div class="label">实际比例</div><div class="value">${currentPriceHtml}</div>
-        <div class="label">${number(limit, 2)} 底线</div><div class="value">买家支付至少 <b>${floorHtml}</b></div>
-        <div class="label">换算汇率</div><div class="value">${state.currentRate ? `¥1 = ₴${number(state.currentRate.rate, 4)} · ${escapeHtml(state.currentRate.source)}` : '<span class="error">未取得汇率</span>'}</div>
+        <div class="label">${number(limit, 2)} 底线</div><div class="value">${floor?.buyerMinor ? '预计买家支付至少 ' : ''}<b>${floorHtml}</b></div>
+        <div class="label">换算汇率</div><div class="value">${state.currentRate ? `¥1 = ₴${number(state.currentRate.rate, 4)} · ${escapeHtml(state.currentRate.source)} ${escapeHtml(state.currentRate.date || '')}` : '<span class="error">未取得汇率</span>'}</div>
       </div>
       ${marketHtml}`;
 
@@ -1171,16 +1228,20 @@
       state.selectedRecordId = select.value;
       saveAssignment();
       renderSellPanel();
-      if (state.marketData) renderSellPanel();
+
     });
 
-    body.querySelector('#sbrh-toggle-used')?.addEventListener('click', () => {
+    body.querySelector('#sbrh-toggle-used')?.addEventListener('click', async () => {
       const selected = currentRecord();
       if (!selected) return;
-      selected.used = !selected.used;
-      saveJson(APP.recordsKey, state.records);
+      await ledgerWrite(() => {
+        const records = loadJson(APP.recordsKey, state.records).map(r => r.id === selected.id ? { ...r, used: !selected.used } : r);
+        saveJson(APP.recordsKey, records);
+        state.records = records;
+      });
+      if (state.currentItem) updateMatches(state.currentItem);
       renderSellPanel();
-      toast(selected.used ? '已标记该成本记录为已售' : '已恢复为未售');
+      toast(!selected.used ? '已标记该成本记录为已售' : '已恢复为未售');
     });
 
     body.querySelectorAll('[data-sbrh-price]').forEach((element) => {
@@ -1201,6 +1262,10 @@
     }
 
     const prices = state.marketData.pricesMinor;
+    if (!floor?.buyerMinor) return '<div class="sbrh-market muted">当前缺少可核实的挂价底线，暂不推荐。</div>';
+    if (prices.length && floor.buyerMinor > Math.max(...prices)) {
+      return '<div class="sbrh-market muted">比例底线高于已读取卖盘，暂不推荐挂价。当前最低 ' + formatMinor(Math.min(...prices)) + '。</div>';
+    }
     const recommendations = Core.recommendPrices({
       pricesMinor: prices,
       floorBuyerMinor: floor?.buyerMinor ?? 0,
@@ -1219,13 +1284,13 @@
       ['balanced', '均衡'],
       ['patient', '耐心'],
     ].map(([key, label]) => {
-      const buyer = recommendations[key];
-      const receive = sellerReceiveForBuyerMinor(buyer);
+      const buyer = Math.ceil(recommendations[key] / 100) * 100;
+      const receive = state.fees.netFor(buyer);
       const ratio = Core.calculateRatio(record.priceCny, rate, receive);
       const active = state.settings.recommendationMode === key ? 'active' : '';
       return `<div class="sbrh-rec ${active}" data-sbrh-price="${buyer}" title="点击填入买家支付">
         <span>${label}</span><b>${formatMinor(buyer)}</b>
-        <small>到账 ${formatMinor(receive)} · 比例 ${ratio?.toFixed(3) ?? '—'}</small>
+        <small>预计到账 ${formatMinor(receive)} · 预计比例 ${ratio?.toFixed(3) ?? '—'}</small>
         <small>${escapeHtml(recommendations.reasons[key])}</small>
       </div>`;
     }).join('');
@@ -1245,6 +1310,10 @@
   function fillBuyerPrice(minor) {
     const sale = findSaleFields();
     if (!sale || sale.buyer !== state.sale?.buyer || !Number.isFinite(minor) || minor <= 0) return;
+    const current = currentRecord();
+    const amounts = getPriceMinorExact();
+    if (!state.fees || !current || current.used || (amounts.buyerMinor > 0 && amounts.receiveMinor > 0
+      && state.fees.netFor(amounts.buyerMinor) !== amounts.receiveMinor)) return;
     const item = getSellDialogItem();
     if (item.assetId !== state.currentItem?.assetId || item.localizedName !== state.currentItem.localizedName) return;
     const input = sale.buyer;
@@ -1270,31 +1339,24 @@
     setTimeout(renderSellPanel, 120);
   }
 
-  function parseListingPrices(data) {
+  function parseListingPrices(data, currency) {
     const prices = [];
-    if (data?.listinginfo && typeof data.listinginfo === 'object') {
-      for (const listing of Object.values(data.listinginfo)) {
-        const base = Number(listing.converted_price ?? listing.price);
-        const fee = Number(listing.converted_fee ?? listing.fee ?? 0);
-        if (Number.isFinite(base) && Number.isFinite(fee) && base + fee > 0) prices.push(base + fee);
+    for (const listing of Object.values(data?.listinginfo || {})) {
+      const converted = listing.converted_price != null && listing.converted_fee != null;
+      const id = Number(converted ? listing.converted_currencyid : listing.currencyid);
+      if (id !== currency && id !== currency + 2000) continue;
+      const base = Number(converted ? listing.converted_price : listing.price);
+      const fee = Number(converted ? listing.converted_fee : listing.fee);
+      if (Number.isSafeInteger(base) && base > 0 && Number.isSafeInteger(fee) && fee >= 0) prices.push(base + fee);
+    }
+    if (!prices.length && currency === 18) {
+      const template = document.createElement('template');
+      template.innerHTML = data?.results_html || data?.listing_html || '';
+      for (const node of template.content.querySelectorAll('.market_listing_price_with_fee')) {
+        if (!/₴|грн|UAH/i.test(node.textContent)) continue;
+        const minor = parseTextPriceMinor(node.textContent);
+        if (minor > 0) prices.push(minor);
       }
-    }
-
-    if (!prices.length && data?.results_html) {
-      const wrapper = document.createElement('div');
-      wrapper.innerHTML = data.results_html;
-      wrapper.querySelectorAll('.market_listing_price_with_fee, .market_listing_price').forEach((node) => {
-        const parsed = parseTextPriceMinor(node.textContent);
-        if (parsed) prices.push(parsed);
-      });
-    }
-    if (!prices.length && data?.listing_html) {
-      const wrapper = document.createElement('div');
-      wrapper.innerHTML = data.listing_html;
-      wrapper.querySelectorAll('.market_listing_price_with_fee, .market_listing_price').forEach((node) => {
-        const parsed = parseTextPriceMinor(node.textContent);
-        if (parsed) prices.push(parsed);
-      });
     }
     return prices.sort((a, b) => a - b);
   }
@@ -1333,11 +1395,11 @@
       }
       return quote;
     }
-    const pricesMinor = parseListingPrices(await response.json());
+    const pricesMinor = parseListingPrices(await response.json(), currency);
     const historyParams = new URLSearchParams({ appid: String(item.appid), market_hash_name: item.marketHashName });
     const history = await fetch('/market/pricehistory/?' + historyParams, { credentials: 'include' })
       .then(result => result.ok ? result.json() : null).catch(() => null);
-    return { pricesMinor, ...Core.parseHistory(history) };
+    return { pricesMinor, ...Core.parseHistory(Number(history?.ecurrency) === currency ? history : null) };
   }
 
   async function fetchAndRenderMarket(force = false) {
@@ -1360,7 +1422,7 @@
     state.marketData = null;
     renderSellPanel();
     try {
-      const currency = Number(uw.g_rgWalletInfo?.wallet_currency ?? 18);
+      const currency = Number(uw.g_rgWalletInfo?.wallet_currency);
       const count = Math.max(10, Math.min(100, Math.trunc(Number(state.settings.marketCount)) || 20));
       const { pricesMinor, ...history } = await loadMarketQuote(item, currency, count);
       if (requestToken !== state.marketRequestToken) return;
@@ -1427,6 +1489,14 @@
       createLauncher();
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
+    window.addEventListener('storage', event => {
+      if (event.key === APP.recordsKey || event.key === APP.assignmentsKey || event.key === null) {
+        state.records = loadJson(APP.recordsKey, []);
+        state.assignments = loadJson(APP.assignmentsKey, {});
+        renderSettingsStatus();
+        if (state.currentItem) { updateMatches(state.currentItem); renderSellPanel(); }
+      }
+    });
     setInterval(poll, 350);
   }
 
