@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Steam 挂刀比例助手（BUFF CSV）
 // @namespace    https://chatgpt.com/
-// @version      0.1.4
+// @version      0.1.5
 // @description  导入 BUFF 购买记录，在 Steam 出售框实时显示实际挂刀比例，并按卖盘深度与近期成交给出快速/均衡/耐心挂价建议。
 // @author       OpenAI
 // @match        https://steamcommunity.com/id/*/inventory*
 // @match        https://steamcommunity.com/profiles/*/inventory*
+// @match        https://steamcommunity.com/my/inventory*
 // @match        https://steamcommunity.com/market*
 // @run-at       document-idle
 // @grant        unsafeWindow
@@ -428,6 +429,69 @@
       return (costCny * uahPerCny) / (receiveMinor / divisor);
     }
 
+    function parseHistory(data) {
+      if (!Array.isArray(data?.prices)) return { historyMedianMinor: null, recentDailyVolume: null };
+      const now = Date.now();
+      const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
+      const oneDayAgo = now - 24 * 60 * 60 * 1000;
+      const points = [];
+      let volume24h = 0;
+
+      data.prices.forEach((row, index) => {
+        const modern = !Array.isArray(row);
+        const priceMajor = Number(modern ? row?.price_median : row[1]);
+        const volume = Number(String(modern ? row?.purchases : row[2]).replace(/,/g, '')) || 1;
+        if (!Number.isFinite(priceMajor) || priceMajor <= 0) return;
+        const rawDate = String(row?.[0] ?? '');
+        const normalizedDate = rawDate.replace(/:\s*([+-])(\d+)$/, (_match, sign, hours) => ` GMT${sign}${String(hours).padStart(2, '0')}00`);
+        let timestamp = modern ? Number(row?.time) * 1000 : Date.parse(normalizedDate);
+        if (modern && !Number.isFinite(timestamp)) return;
+        if (!Number.isFinite(timestamp)) timestamp = Date.parse(rawDate.replace(/:\s*\+\d+$/, ' GMT+0000'));
+        const fromEnd = data.prices.length - 1 - index;
+        const isRecent7d = Number.isFinite(timestamp) ? timestamp >= sevenDaysAgo : fromEnd < 168;
+        const isRecent24h = Number.isFinite(timestamp) ? timestamp >= oneDayAgo : fromEnd < 24;
+        if (isRecent7d) points.push({ value: Math.round(priceMajor * 100), weight: volume });
+        if (isRecent24h) volume24h += volume;
+      });
+
+      return {
+        historyMedianMinor: weightedMedian(points),
+        recentDailyVolume: volume24h > 0 ? volume24h : null,
+      };
+    }
+
+    function readMarketPage(html, item, currency, count) {
+      const json = html.match(/<script\b[^>]*\bid=["']valve-ssr-data["'][^>]*>([\s\S]*?)<\/script>/i)?.[1];
+      if (!json) throw new Error('Steam 没有返回可读取的卖盘数据');
+      const page = JSON.parse(json);
+      const queries = JSON.parse(page.renderContext.queryData).queries;
+      function itemQuery(name) {
+        return queries.find(({ queryKey }) => queryKey[0] === 'market' && queryKey[1] === name
+          && Number(queryKey[2]) === item.appid && queryKey[3] === item.marketHashName)?.state?.data;
+      }
+      const book = itemQuery('orderbook');
+      if (!book) {
+        // A group page may default to a different wear or StatTrak variant.
+        const group = page.loaderData.map(entry => typeof entry === 'string' ? JSON.parse(entry) : entry)
+          .find(entry => Number(entry?.appid) === item.appid
+            && entry.buckets?.some(bucket => bucket.bucket_id === item.marketHashName));
+        const name = group?.listingQuery?.strItemName;
+        if (!name || !/^G[0-9A-F]+$/i.test(name)) throw new Error('Steam 未返回这件饰品的卖盘');
+        return { variantPath: '/market/listings/' + item.appid + '/' + name + '/' + encodeURIComponent(item.marketHashName) };
+      }
+      if (Number(book.eCurrency) !== currency) throw new Error('市场报价币种与当前钱包不一致');
+      const pricesMinor = [];
+      const levels = book.rgCompactSellOrders ?? [];
+      for (let i = 0; i + 1 < levels.length && pricesMinor.length < count; i += 2) {
+        const amount = Number(levels[i]);
+        const quantity = Number(levels[i + 1]);
+        if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(quantity) || quantity <= 0) continue;
+        pricesMinor.push(...Array(Math.min(quantity, count - pricesMinor.length)).fill(amount));
+      }
+      const history = itemQuery('pricehistory');
+      return { pricesMinor, ...parseHistory(Number(history?.ecurrency) === currency ? history : null) };
+    }
+
     return {
       stableHash,
       parseCsv,
@@ -442,6 +506,8 @@
       inferTickMinor,
       recommendPrices,
       calculateRatio,
+      parseHistory,
+      readMarketPage,
     };
   })();
 
@@ -452,7 +518,7 @@
 
   const uw = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const APP = Object.freeze({
-    version: '0.1.4',
+    version: '0.1.5',
     recordsKey: 'sbrh.buffRecords.v1',
     settingsKey: 'sbrh.settings.v1',
     assignmentsKey: 'sbrh.assignments.v1',
@@ -474,6 +540,7 @@
     settings: { ...DEFAULT_SETTINGS, ...loadJson(APP.settingsKey, {}) },
     assignments: loadJson(APP.assignmentsKey, {}),
     currentRate: null,
+    sale: null,
     panel: null,
     settingsModal: null,
     lastAssetId: null,
@@ -483,7 +550,6 @@
     currentMatches: [],
     selectedRecordId: null,
     marketData: null,
-    updateTimer: null,
     marketRequestToken: 0,
   };
 
@@ -611,12 +677,37 @@
     return `₴${number(minor / 100, Number.isInteger(minor / 100) ? 0 : 2)}`;
   }
 
+  function findSaleFields() {
+    // The React inventory dialog renders both unit prices with a numeric zero
+    // placeholder. Quantity has no such placeholder. The order is the same on mobile.
+    if (/\/inventory\/?$/.test(location.pathname)) {
+      const agreement = 'form a[href^="https://store.steampowered.com/subscriber_agreement"]';
+      for (const link of document.querySelectorAll(agreement)) {
+        const dialog = link.closest('form');
+        if (!dialog || !dialog.querySelector('img[alt]') || !dialog.getClientRects().length) continue;
+        const prices = [...dialog.querySelectorAll('input[placeholder="0"], input[placeholder="0.00"]')]
+          .filter(input => !input.readOnly && !input.disabled && input.getClientRects().length);
+        if (prices.length === 2) return { dialog, buyer: prices[0], receive: prices[1], modern: true };
+      }
+    }
+
+    const dialog = document.getElementById('market_sell_dialog');
+    if (!dialog?.getClientRects().length) return null;
+    const buyer = dialog.querySelector('#market_sell_buyercurrency_input');
+    const receive = dialog.querySelector('#market_sell_currency_input');
+    return buyer && receive ? { dialog, buyer, receive, modern: false } : null;
+  }
+
   function getSellDialogItem() {
     const dialogItem = uw.SellItemDialog?.m_item;
     const selectedItem = uw.g_ActiveInventory?.selectedItem;
-    const raw = dialogItem || selectedItem || null;
+    const modern = state.sale?.modern;
+    const previewName = modern ? state.sale.dialog.querySelector('img[alt]')?.alt?.trim() : '';
+    let raw = modern ? selectedItem : dialogItem || selectedItem;
+    if (previewName && raw && ![raw.name, raw.description?.name, raw.description?.market_name,
+      raw.description?.market_hash_name].includes(previewName)) raw = null;
     const description = raw?.description || raw || {};
-    const domNames = [
+    const domNames = modern ? [previewName] : [
       document.querySelector('#market_sell_dialog_item_name')?.textContent,
       document.querySelector('#market_sell_dialog .market_listing_item_name')?.textContent,
       document.querySelector('#market_sell_dialog .hover_item_name')?.textContent,
@@ -633,7 +724,7 @@
     ].filter(Boolean).map((name) => String(name).trim());
 
     const appid = Number(raw?.appid ?? description?.appid ?? 730);
-    const assetId = String(raw?.id ?? raw?.assetid ?? selectedItem?.id ?? selectedItem?.assetid ?? '');
+    const assetId = String(raw?.id ?? raw?.assetid ?? '');
     const marketHashName = String(description?.market_hash_name ?? raw?.market_hash_name ?? '').trim();
     return {
       raw,
@@ -648,6 +739,11 @@
   }
 
   function getPriceMinorExact() {
+    const fields = state.sale;
+    if (!fields) return { buyerMinor: null, receiveMinor: null };
+    if (fields.modern) {
+      return { buyerMinor: modernPriceMinor(fields.buyer), receiveMinor: modernPriceMinor(fields.receive) };
+    }
     let buyerMinor = null;
     let receiveMinor = null;
     try {
@@ -661,13 +757,24 @@
       console.debug('[挂刀助手] Steam 精确金额读取失败', error);
     }
 
-    if (!Number.isFinite(buyerMinor) || buyerMinor <= 0) buyerMinor = parseInputMinor('#market_sell_buyercurrency_input');
-    if (!Number.isFinite(receiveMinor) || receiveMinor <= 0) receiveMinor = parseInputMinor('#market_sell_currency_input');
+    if (!Number.isFinite(buyerMinor) || buyerMinor <= 0) buyerMinor = parseInputMinor(fields.buyer);
+    if (!Number.isFinite(receiveMinor) || receiveMinor <= 0) receiveMinor = parseInputMinor(fields.receive);
     return { buyerMinor, receiveMinor };
   }
 
-  function parseInputMinor(selector) {
-    const value = document.querySelector(selector)?.value;
+  function modernPriceMinor(input) {
+    const text = input.value.trim().replace(/\s/g, '');
+    if (!/^\d+(?:[.,]\d+)*$/.test(text)) return null;
+    const parts = text.split(/[.,]/);
+    const tail = parts.pop();
+    const grouped = tail.length === 3 && parts.length > 0 && parts[parts.length - 1] !== '0';
+    const value = !parts.length || grouped ? parts.join('') + tail : parts.join('') + '.' + tail;
+    const amount = input.placeholder === '0' ? Math.trunc(Number(value)) : Number(value);
+    return amount > 0 ? Math.round(amount * 100) : null;
+  }
+
+  function parseInputMinor(input) {
+    const value = input.value;
     if (!value) return null;
     try {
       const code = getWalletCurrencyCode();
@@ -942,9 +1049,8 @@
   }
 
   function ensureSellPanel() {
-    const dialog = document.querySelector('#market_sell_dialog');
-    const buyerInput = document.querySelector('#market_sell_buyercurrency_input');
-    if (!dialog || !buyerInput) return null;
+    if (!state.sale?.buyer.isConnected) return null;
+    const { dialog, buyer: buyerInput, modern } = state.sale;
     let panel = document.getElementById('sbrh-panel');
     if (panel && dialog.contains(panel)) return panel;
     panel?.remove();
@@ -954,11 +1060,11 @@
     panel.innerHTML = `
       <div class="sbrh-head">
         <div class="sbrh-title">挂刀比例助手 <span class="muted">v${APP.version}</span></div>
-        <div class="sbrh-actions"><button id="sbrh-panel-refresh">刷新市场</button><button id="sbrh-panel-settings" class="secondary">设置 / 导入</button></div>
+        <div class="sbrh-actions"><button type="button" id="sbrh-panel-refresh">刷新市场</button><button type="button" id="sbrh-panel-settings" class="secondary">设置 / 导入</button></div>
       </div>
       <div id="sbrh-panel-body"></div>`;
 
-    const anchor = buyerInput.closest('.market_dialog_input')?.parentElement
+    const anchor = modern ? dialog : buyerInput.closest('.market_dialog_input')?.parentElement
       || buyerInput.parentElement?.parentElement
       || dialog.querySelector('.newmodal_content')
       || dialog;
@@ -972,14 +1078,6 @@
     panel.querySelector('#sbrh-panel-settings').addEventListener('click', openSettings);
     panel.querySelector('#sbrh-panel-refresh').addEventListener('click', () => fetchAndRenderMarket(true));
 
-    const schedule = () => {
-      clearTimeout(state.updateTimer);
-      state.updateTimer = setTimeout(renderSellPanel, 90);
-    };
-    buyerInput.addEventListener('input', schedule);
-    buyerInput.addEventListener('keyup', schedule);
-    buyerInput.addEventListener('change', schedule);
-    document.querySelector('#market_sell_currency_input')?.addEventListener('input', schedule);
     return panel;
   }
 
@@ -996,13 +1094,15 @@
       return;
     }
 
+    ++state.marketRequestToken;
     state.currentItem = item;
     state.lastAssetId = item.assetId;
     state.marketData = null;
     updateMatches(item);
     await getExchangeRate(false).catch((error) => console.warn(error));
+    if (state.currentItem !== item) return;
     renderSellPanel();
-    if (state.settings.autoRefreshMarket) fetchAndRenderMarket(false);
+    if (state.settings.autoRefreshMarket && Number(uw.g_rgWalletInfo?.wallet_currency ?? 18) === 18) fetchAndRenderMarket(false);
   }
 
   function renderSellPanel() {
@@ -1016,6 +1116,10 @@
     }
 
     const record = currentRecord();
+    if (Number(uw.g_rgWalletInfo?.wallet_currency ?? 18) !== 18) {
+      body.textContent = '当前汇率设置用于乌克兰格里夫纳（UAH）钱包。此钱包无法按 CNY→UAH 计算比例。';
+      return;
+    }
     const { buyerMinor, receiveMinor } = getPriceMinorExact();
     const rate = Number(state.currentRate?.rate);
     const ratio = record && Number.isFinite(rate)
@@ -1038,7 +1142,7 @@
     } else if (!state.currentMatches.length) {
       matchHtml = `<span class="error">未找到“${escapeHtml(item.localizedName)}”的购买记录</span>`;
     } else {
-      matchHtml = `<select id="sbrh-record-select">${options}</select> <button id="sbrh-toggle-used" class="secondary">${record?.used ? '恢复未售' : '标记已售'}</button>`;
+      matchHtml = `<select id="sbrh-record-select">${options}</select> <button type="button" id="sbrh-toggle-used" class="secondary">${record?.used ? '恢复未售' : '标记已售'}</button>`;
     }
 
     const currentPriceHtml = ratio === null
@@ -1089,7 +1193,8 @@
       return '<div class="sbrh-market muted">匹配到 BUFF 成本后，才会计算推荐价。</div>';
     }
     if (!state.marketData) {
-      return '<div class="sbrh-market muted">正在读取 Steam 当前卖盘与近期成交……</div>';
+      return state.settings.autoRefreshMarket ? '<div class="sbrh-market muted">正在读取 Steam 当前卖盘与近期成交……</div>'
+        : '<div class="sbrh-market muted">点击“刷新市场”读取卖盘。</div>';
     }
     if (state.marketData.error) {
       return `<div class="sbrh-market error">市场数据读取失败：${escapeHtml(state.marketData.error)}</div>`;
@@ -1138,16 +1243,29 @@
   }
 
   function fillBuyerPrice(minor) {
-    const input = document.querySelector('#market_sell_buyercurrency_input');
-    if (!input || !Number.isFinite(minor) || minor <= 0) return;
-    input.value = formatMinor(minor);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    try {
-      uw.SellItemDialog?.OnBuyerPriceInputKeyUp?.();
-    } catch (error) {
-      console.warn('[挂刀助手] 无法调用 Steam 价格联动函数', error);
-      input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: '0' }));
+    const sale = findSaleFields();
+    if (!sale || sale.buyer !== state.sale?.buyer || !Number.isFinite(minor) || minor <= 0) return;
+    const item = getSellDialogItem();
+    if (item.assetId !== state.currentItem?.assetId || item.localizedName !== state.currentItem.localizedName) return;
+    const input = sale.buyer;
+    if (sale.modern) {
+      // The currency symbol is a sibling, and React controls the numeric text.
+      const price = input.placeholder === '0' ? String(Math.ceil(minor / 100)) : (minor / 100).toFixed(2);
+      input.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, price);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.blur();
+    } else {
+      input.value = formatMinor(minor);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      try {
+        uw.SellItemDialog?.OnBuyerPriceInputKeyUp?.();
+      } catch (error) {
+        console.warn('[挂刀助手] 无法调用 Steam 价格联动函数', error);
+        input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: '0' }));
+      }
     }
     setTimeout(renderSellPanel, 120);
   }
@@ -1195,33 +1313,31 @@
     return match ? Math.round(Number(match[0]) * 100) : null;
   }
 
-  function parseHistory(data) {
-    if (!Array.isArray(data?.prices)) return { historyMedianMinor: null, recentDailyVolume: null };
-    const now = Date.now();
-    const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
-    const oneDayAgo = now - 24 * 60 * 60 * 1000;
-    const points = [];
-    let volume24h = 0;
-
-    data.prices.forEach((row, index) => {
-      const priceMajor = Number(row?.[1]);
-      const volume = Number(String(row?.[2] ?? '0').replace(/,/g, '')) || 1;
-      if (!Number.isFinite(priceMajor) || priceMajor <= 0) return;
-      const rawDate = String(row?.[0] ?? '');
-      const normalizedDate = rawDate.replace(/:\s*([+-])(\d+)$/, (_match, sign, hours) => ` GMT${sign}${String(hours).padStart(2, '0')}00`);
-      let timestamp = Date.parse(normalizedDate);
-      if (!Number.isFinite(timestamp)) timestamp = Date.parse(rawDate.replace(/:\s*\+\d+$/, ' GMT+0000'));
-      const fromEnd = data.prices.length - 1 - index;
-      const isRecent7d = Number.isFinite(timestamp) ? timestamp >= sevenDaysAgo : fromEnd < 168;
-      const isRecent24h = Number.isFinite(timestamp) ? timestamp >= oneDayAgo : fromEnd < 24;
-      if (isRecent7d) points.push({ value: Math.round(priceMajor * 100), weight: volume });
-      if (isRecent24h) volume24h += volume;
+  async function loadMarketQuote(item, currency, count) {
+    const encoded = encodeURIComponent(item.marketHashName);
+    const params = new URLSearchParams({
+      query: '', start: '0', count: String(count), currency: String(currency),
+      country: uw.g_strCountryCode || 'UA', language: uw.g_strLanguage || 'schinese',
     });
-
-    return {
-      historyMedianMinor: Core.weightedMedian(points),
-      recentDailyVolume: volume24h > 0 ? volume24h : null,
-    };
+    const listingPath = '/market/listings/' + item.appid + '/' + encoded;
+    const url = state.sale?.modern ? listingPath : listingPath + '/render/?' + params;
+    const response = await fetch(url, { credentials: 'include' });
+    if (!response.ok) throw new Error('卖盘 HTTP ' + response.status);
+    if (response.headers.get('content-type')?.includes('text/html')) {
+      let quote = Core.readMarketPage(await response.text(), item, currency, count);
+      if (quote.variantPath) {
+        const variant = await fetch(quote.variantPath, { credentials: 'include' });
+        if (!variant.ok) throw new Error('细分饰品卖盘 HTTP ' + variant.status);
+        quote = Core.readMarketPage(await variant.text(), item, currency, count);
+        if (quote.variantPath) throw new Error('Steam 未返回所选磨损的卖盘');
+      }
+      return quote;
+    }
+    const pricesMinor = parseListingPrices(await response.json());
+    const historyParams = new URLSearchParams({ appid: String(item.appid), market_hash_name: item.marketHashName });
+    const history = await fetch('/market/pricehistory/?' + historyParams, { credentials: 'include' })
+      .then(result => result.ok ? result.json() : null).catch(() => null);
+    return { pricesMinor, ...Core.parseHistory(history) };
   }
 
   async function fetchAndRenderMarket(force = false) {
@@ -1244,32 +1360,11 @@
     state.marketData = null;
     renderSellPanel();
     try {
-      const country = encodeURIComponent(String(uw.g_strCountryCode ?? 'UA'));
-      const language = encodeURIComponent(String(uw.g_strLanguage ?? 'schinese'));
-      const currency = encodeURIComponent(String(uw.g_rgWalletInfo?.wallet_currency ?? 18));
-      const count = Math.max(10, Math.min(100, Number(state.settings.marketCount) || 20));
-      const encodedName = encodeURIComponent(item.marketHashName);
-      const listingUrl = `/market/listings/${item.appid}/${encodedName}/render/?query=&start=0&count=${count}&country=${country}&language=${language}&currency=${currency}`;
-      const historyUrl = `/market/pricehistory/?appid=${item.appid}&market_hash_name=${encodedName}`;
-
-      const [listingResult, historyResult] = await Promise.allSettled([
-        fetch(listingUrl, { credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest' } }).then((response) => {
-          if (!response.ok) throw new Error(`卖盘 HTTP ${response.status}`);
-          return response.json();
-        }),
-        fetch(historyUrl, { credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest' } }).then((response) => {
-          if (!response.ok) throw new Error(`成交历史 HTTP ${response.status}`);
-          return response.json();
-        }),
-      ]);
-
+      const currency = Number(uw.g_rgWalletInfo?.wallet_currency ?? 18);
+      const count = Math.max(10, Math.min(100, Math.trunc(Number(state.settings.marketCount)) || 20));
+      const { pricesMinor, ...history } = await loadMarketQuote(item, currency, count);
       if (requestToken !== state.marketRequestToken) return;
-      if (listingResult.status !== 'fulfilled') throw listingResult.reason;
-      const pricesMinor = parseListingPrices(listingResult.value);
       if (!pricesMinor.length) throw new Error('Steam 返回了空卖盘');
-      const history = historyResult.status === 'fulfilled'
-        ? parseHistory(historyResult.value)
-        : { historyMedianMinor: null, recentDailyVolume: null };
       const groups = Core.groupPrices(pricesMinor);
       const tickMinor = getWalletCurrencyCode() === 'UAH'
         ? 100
@@ -1294,13 +1389,26 @@
   }
 
   function poll() {
-    const dialog = document.querySelector('#market_sell_dialog');
-    const input = document.querySelector('#market_sell_buyercurrency_input');
-    if (!dialog || !input) return;
+    const sale = findSaleFields();
+    const replaced = sale?.buyer !== state.sale?.buyer || sale?.receive !== state.sale?.receive;
+    if (replaced) {
+      ++state.marketRequestToken;
+      state.panel?.remove();
+      state.panel = null;
+      state.currentItem = null;
+      state.marketData = null;
+      state.lastBuyerMinor = null;
+      state.lastReceiveMinor = null;
+    }
+    state.sale = sale;
+    if (!sale) return;
+    const needsPanel = !state.panel?.isConnected;
     ensureSellPanel();
     const item = getSellDialogItem();
-    const assetChanged = item.assetId && item.assetId !== state.lastAssetId;
-    if (assetChanged || !state.currentItem) refreshCurrentItem(assetChanged);
+    const changed = !state.currentItem || item.assetId !== state.lastAssetId
+      || item.localizedName !== state.currentItem.localizedName || item.marketHashName !== state.currentItem.marketHashName;
+    if (changed) refreshCurrentItem(true);
+    else if (needsPanel) renderSellPanel();
 
     const amounts = getPriceMinorExact();
     if (amounts.buyerMinor !== state.lastBuyerMinor || amounts.receiveMinor !== state.lastReceiveMinor) {
@@ -1316,7 +1424,6 @@
     getExchangeRate(false).then(renderSettingsStatus).catch(() => null);
     GM_registerMenuCommand?.('打开挂刀助手设置', openSettings);
     const observer = new MutationObserver(() => {
-      ensureSellPanel();
       createLauncher();
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
